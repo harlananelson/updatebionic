@@ -357,4 +357,8 @@ echo "Sentinel written: $SENTINEL ($TODAY)"
 echo ""
 echo "Next: each user runs ./setup-user.sh to build their own per-user"
 echo "environments (r_env, lhn_prod, lhn_dev) and Jupyter kernels."
-echo "Setup completed at: $(date)"
+# NOT "Setup completed at:" -- that is setup-user.sh's completion line, and the HDL morning
+# runner waits for it in the setup-user log. setup-user.sh runs this script nested (when the
+# sentinel is missing) with output into that same log, so the shared wording made the wait
+# match early: 2026-11-19 "MATCHED after 873s" before r_env existed. grep is case-sensitive.
+echo "System setup finished at: $(date)"

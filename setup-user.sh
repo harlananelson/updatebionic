@@ -319,8 +319,13 @@ fi
 # ========== Logging ==========
 mkdir -p "$HOME/logs"
 LOG_FILE="$HOME/logs/setup-user-$(date +%Y%m%d-%H%M%S).log"
-exec > >(tee -a "$LOG_FILE") 2>&1
+# Every line gets an HH:MM:SS prefix so a slow morning can be attributed to a step
+# (2026-12-15: the runner's wait timed out at 90 min, normal is 53-60, and nothing said
+# where the time went). Unanchored greps for "Setup completed at:" still match.
+exec > >(while IFS= read -r l; do printf '%(%H:%M:%S)T %s\n' -1 "$l"; done | tee -a "$LOG_FILE") 2>&1
 echo "Logging to $LOG_FILE"
+# A death under set -e leaves a marker, so a dead build is distinguishable from a slow one.
+trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "SETUP_USER_DIED rc=$rc"; fi' EXIT
 
 # ========== Auto-fetch sibling scripts (setup-system.sh, requirements*) ==========
 #
