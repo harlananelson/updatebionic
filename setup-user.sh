@@ -39,6 +39,10 @@
 
 # Note: Not using -u (nounset) because conda activation scripts have unbound variables
 set -eo pipefail
+# Any non-zero exit (set -e death or an explicit `exit 1`, e.g. ssh/git/conda missing
+# below) leaves a marker. The HDL runner's wait step ends on it at once instead of
+# waiting out its 90-minute cap (2026-12-15). exec on self-update re-arms it.
+trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "SETUP_USER_DIED rc=$rc"; fi' EXIT
 
 # ========== PATH bootstrap (Critical) ==========
 #
@@ -324,8 +328,6 @@ LOG_FILE="$HOME/logs/setup-user-$(date +%Y%m%d-%H%M%S).log"
 # where the time went). Unanchored greps for "Setup completed at:" still match.
 exec > >(while IFS= read -r l; do printf '%(%H:%M:%S)T %s\n' -1 "$l"; done | tee -a "$LOG_FILE") 2>&1
 echo "Logging to $LOG_FILE"
-# A death under set -e leaves a marker, so a dead build is distinguishable from a slow one.
-trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "SETUP_USER_DIED rc=$rc"; fi' EXIT
 
 # ========== Auto-fetch sibling scripts (setup-system.sh, requirements*) ==========
 #
@@ -603,7 +605,9 @@ PYTHON_VERSION="3.10"
 R_ENV_PATH="/tmp/r_env-$CURRENT_USER"
 
 SKIP_R_ENV_BUILD=0
-if [ -d "$R_ENV_PATH" ] && [ -x "$R_ENV_PATH/bin/R" ] && [ -d "$R_ENV_PATH/lib/R/library" ] && [ "${FORCE_R_ENV_SOLVE:-0}" != "1" ]; then
+# .build-complete is touched only after every r_env package step below; without it a
+# relaunch after a mid-build death would treat a half-built env as complete (2026-12-15).
+if [ -d "$R_ENV_PATH" ] && [ -x "$R_ENV_PATH/bin/R" ] && [ -d "$R_ENV_PATH/lib/R/library" ] && [ -f "$R_ENV_PATH/.build-complete" ] && [ "${FORCE_R_ENV_SOLVE:-0}" != "1" ]; then
     echo "R environment already complete at $R_ENV_PATH — skipping rebuild."
     echo "(Set FORCE_R_ENV_SOLVE=1 to force a full rebuild.)"
     SKIP_R_ENV_BUILD=1
@@ -643,7 +647,8 @@ fi
 # libraries that live inside it. Set FORCE_R_ENV_SOLVE=1 to force a fresh
 # from-scratch build instead.
 CLONED_R_ENV="$SKIP_R_ENV_BUILD"   # 1 = already complete, skip solve + package installs
-if [ -z "${FORCE_R_ENV_SOLVE:-}" ]; then
+# Not when our own env is already complete: a failed clone below rm -rf's $R_ENV_PATH.
+if [ -z "${FORCE_R_ENV_SOLVE:-}" ] && [ "$SKIP_R_ENV_BUILD" -eq 0 ]; then
     for candidate in /tmp/r_env-*; do
         [ "$candidate" = "$R_ENV_PATH" ] && continue
         [ -x "$candidate/bin/R" ] || continue           # complete env only
@@ -828,6 +833,7 @@ EOF
     else
         echo "Cloned env already contains geospatial + Python + CRAN + GitHub packages; skipping rebuilds."
     fi
+    touch "$R_ENV_PATH/.build-complete"
 
     # Register Python kernel for R environment (per-user; Jupyter kernels live
     # in $HOME, not inside the env, so this runs whether the env was solved or
@@ -1194,7 +1200,9 @@ fi   # end BUILD_LHN_PROD guard (Part 8)
 echo ""
 echo "========== Part 9: Create Development Environment (lhn_dev) =========="
 
-if [[ -d "$DEV_ENV_PATH" ]] && [[ -x "$DEV_ENV_PATH/bin/python" ]] && [[ "${FORCE_LHN_DEV_REBUILD:-0}" != "1" ]]; then
+# .build-complete: see r_env. A death between the lhn install and the pandas restore
+# below left a python that passes every other test (2026-12-15).
+if [[ -d "$DEV_ENV_PATH" ]] && [[ -x "$DEV_ENV_PATH/bin/python" ]] && [[ -f "$DEV_ENV_PATH/.build-complete" ]] && [[ "${FORCE_LHN_DEV_REBUILD:-0}" != "1" ]]; then
     echo "lhn_dev already exists at $DEV_ENV_PATH — skipping rebuild."
     echo "(Set FORCE_LHN_DEV_REBUILD=1 to force a full rebuild.)"
     conda activate "$DEV_ENV_PATH"
@@ -1306,6 +1314,7 @@ pip install ipykernel
 ensure_plotnine_in_env "$DEV_ENV_PATH"
 
 fi  # end lhn_dev skip/build block
+touch "$DEV_ENV_PATH/.build-complete"
 
 echo "Registering Jupyter kernel for development environment..."
 # Use the env's interpreter EXPLICITLY rather than trusting `conda activate` to have
@@ -1649,4 +1658,19 @@ echo "  Terminal shortcuts:"
 echo "    oldbase  - Switch to original Docker conda with pyspark"
 echo "    oldconda - Make /opt/conda available without activating"
 echo ""
+# Verified marker for the HDL morning runner's "ensure setup" step (hdl-daily.js
+# decideSetup): written ONLY when both envs the queue uses actually load. The runner then
+# skips the build on later ticks today; with no marker it waits for, or relaunches, the
+# build. /tmp is wiped with the container, and the runner compares this date to HDL's own.
+SETUP_OK_MARKER="/tmp/hdl-setup-ok-$CURRENT_USER"
+rm -f "$SETUP_OK_MARKER"
+# stderr is left to reach the log, so an UNVERIFIED day says why.
+if "$R_ENV_PATH/bin/Rscript" -e "library(IRkernel)" >/dev/null \
+   && "$DEV_ENV_PATH/bin/python" -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('lhn') is None)" \
+   && [ -x "$R_ENV_PATH/bin/txtarchive" ]; then
+    date +%F > "$SETUP_OK_MARKER"
+    echo "SETUP_VERIFIED: r_env loads IRkernel, lhn_dev finds lhn, txtarchive present -> $SETUP_OK_MARKER"
+else
+    echo "SETUP_UNVERIFIED: r_env IRkernel, lhn_dev lhn or r_env txtarchive missing; no marker written"
+fi
 echo "Setup completed at: $(date)"
