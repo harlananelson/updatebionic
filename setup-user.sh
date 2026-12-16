@@ -823,7 +823,18 @@ EOF
         R_PACKAGES_CRAN=("ggsurvfit" "themis" "estimability" "mvtnorm" "numDeriv" "emmeans" "Delta" "vip" "IRkernel" "reticulate" "visNetwork" "config" "sparklyr" "table1" "tableone" "equatiomatic" "svglite" "survRM2" "lobstr" "butcher" "probably" "shades" "ggfittext" "gggenes" "kernelshap" "shapviz" "ggdag" "msm" "flexsurv" "mstate" "JMbayes2" "fdapace" "nlme" "TrialEmulation" "randomForestSRC" "timeROC" "data.tree" "DiagrammeR" "cmprsk" "doParallel" "mets" "plotrix" "Publish" "glmnet" "riskRegression" "timereg" "pec" "parameters" "skimr" "smd" "sandwich" "lmtest" "epitools" "cowplot" "ggalluvial")
         R_CRAN_PACKAGES_QUOTED=$(printf "'%s'," "${R_PACKAGES_CRAN[@]}")
         R_CRAN_PACKAGES_QUOTED=${R_CRAN_PACKAGES_QUOTED%,}
-        R -e ".libPaths(c('$R_LIB_PATH', .libPaths())); pkgs <- c(${R_CRAN_PACKAGES_QUOTED}); missing_pkgs <- pkgs[!sapply(pkgs, requireNamespace, quietly = TRUE)]; if (length(missing_pkgs) > 0) { install.packages(missing_pkgs, lib='$R_LIB_PATH', repos='https://cloud.r-project.org') }"
+        # Pass 1 in parallel (measured 2026-12-16: these one-at-a-time source installs took
+        # ~33 min of a 78-min build on a 16-CPU node), pass 2 serially for whatever pass 1
+        # left missing. install.packages only WARNS on a failed package and R -e still exits
+        # 0, so set -e never sees it; the check after the loop is what names a missing
+        # package (CRAN_OK / CRAN_MISSING). Non-fatal on purpose: stopping here would block
+        # the PySpark jobs too. Rollback without a push: R_CRAN_NCPUS=1 in the launch command.
+        # No MAKEFLAGS: with Ncpus > 1, R drives the parallel make itself.
+        for _ncpus in "${R_CRAN_NCPUS:-8}" 1; do
+            echo "CRAN pass: Ncpus=$_ncpus"
+            R -e ".libPaths(c('$R_LIB_PATH', .libPaths())); pkgs <- c(${R_CRAN_PACKAGES_QUOTED}); missing_pkgs <- pkgs[!sapply(pkgs, requireNamespace, quietly = TRUE)]; if (length(missing_pkgs) > 0) { install.packages(missing_pkgs, lib='$R_LIB_PATH', repos='https://cloud.r-project.org', Ncpus=$_ncpus) }"
+        done
+        "$R_ENV_PATH/bin/Rscript" -e ".libPaths(c('$R_LIB_PATH', .libPaths())); pkgs <- c(${R_CRAN_PACKAGES_QUOTED}); m <- pkgs[!sapply(pkgs, requireNamespace, quietly = TRUE)]; cat(if (length(m)) paste(c('CRAN_MISSING:', m), collapse = ' ') else 'CRAN_OK', '\n')" || echo "CRAN_CHECK_FAILED"
 
         # Install GitHub-only R packages
         echo "Installing R packages from GitHub..."
