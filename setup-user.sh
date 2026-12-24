@@ -603,7 +603,11 @@ echo "========== Part 5: Create R Environment =========="
 # R 4.5.3 since 2026-12-24 (Harlan). conda-forge had stopped rebuilding r-sf/r-units
 # for R 4.4, and the 4.4 geospatial solve took 5 h that morning. REVISIT when
 # conda-forge adds R 4.7: 4.5 then becomes the line that stops getting rebuilds.
-# Rollback: set this back to "4.4.0" (the version guards below then force a rebuild).
+# Must be a full x.y.z: the version guards match conda-meta/r-base-<x.y.z>-*.json exactly,
+# so a pin like "4.5" matches nothing and the env would be rebuilt on every launch.
+# Rollback: set this back to "4.4.0" AND set GEO_SPECS="" at the main solve, because
+# under 4.4.0 r-sf/r-units conflict with the main solve (requirements-R.txt comment).
+# The version guards then force a clean rebuild.
 R_VERSION="4.5.3"
 PYTHON_VERSION="3.10"
 R_ENV_PATH="/tmp/r_env-$CURRENT_USER"
@@ -621,7 +625,7 @@ if [ -d "$R_ENV_PATH" ] && [ -x "$R_ENV_PATH/bin/R" ] && [ -d "$R_ENV_PATH/lib/R
     echo "(Set FORCE_R_ENV_SOLVE=1 to force a full rebuild.)"
     SKIP_R_ENV_BUILD=1
 elif [ -d "$R_ENV_PATH" ]; then
-    echo "R environment at $R_ENV_PATH is incomplete or FORCE_R_ENV_SOLVE=1 — removing and recreating..."
+    echo "R environment at $R_ENV_PATH is incomplete, not R $R_VERSION, or FORCE_R_ENV_SOLVE=1 — removing and recreating..."
     conda env remove -p "$R_ENV_PATH" -y 2>/dev/null || rm -rf "$R_ENV_PATH"
 fi
 
@@ -748,8 +752,11 @@ if [ "$CLONED_R_ENV" -eq 0 ]; then
             python=${PYTHON_VERSION} r-base=${R_VERSION} cmake r-rcpptoml r-irkernel \
             $GEO_SPECS $R_CONDA_SPECS && break
         GEO_SPECS=""
+        # Start each retry from an empty prefix, so a package linked by a failed
+        # attempt (e.g. sf) cannot survive into an env whose solve never included it.
+        rm -rf "$R_ENV_PATH"
         RETRY_COUNT=$((RETRY_COUNT+1))
-        echo "Environment creation failed. Retrying... (Attempt $RETRY_COUNT of $MAX_RETRIES)"
+        echo "Environment creation failed. Retrying without r-sf/r-units... (Attempt $RETRY_COUNT of $MAX_RETRIES)"
         sleep 5
     done
 fi
