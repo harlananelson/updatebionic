@@ -2,7 +2,7 @@
 # add-r-kernel.sh
 #
 # Purpose: Add R environment and kernel to an existing container setup
-# Creates /tmp/r_env with R 4.4.0 + Python 3.10 and registers Jupyter kernels
+# Creates /tmp/r_env with R 4.5.3 + Python 3.10 and registers Jupyter kernels
 #
 # Usage:
 #   chmod +x add-r-kernel.sh
@@ -10,7 +10,7 @@
 #
 # After running, select kernels in JupyterLab:
 #   - "Python 3.10 (r_env)" for Python ML work
-#   - "R 4.4.0 (r_env)" for R analysis
+#   - "R 4.5.3 (r_env)" for R analysis
 
 set -eo pipefail
 
@@ -49,7 +49,7 @@ conda config --set channel_priority strict
 echo ""
 echo "========== Part 2: Create R Environment =========="
 
-R_VERSION="4.4.0"
+R_VERSION="4.5.3"   # unvalidated on 4.5 (setup-user.sh is the tested path)
 PYTHON_VERSION="3.10"
 R_ENV_PATH="/tmp/r_env"
 R_LIB_PATH="$R_ENV_PATH/lib/R/library"
@@ -196,7 +196,7 @@ echo "R Environment created at: $R_ENV_PATH"
 echo ""
 echo "Available Kernels:"
 echo "  - Python 3.10 (r_env)  <- For Python ML work"
-echo "  - R 4.4.0 (r_env)      <- For R analysis"
+echo "  - R 4.5.3 (r_env)      <- For R analysis"
 echo ""
 echo "To activate in terminal:"
 echo "  source /tmp/miniconda/bin/activate /tmp/r_env"

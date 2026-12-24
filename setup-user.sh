@@ -7,7 +7,7 @@
 #
 # This script provisions, for the CURRENT user:
 #   1. SSH key restoration (from that user's persistent storage)
-#   2. R environment with Python 3.10 and R 4.4.0 (/tmp/r_env-<user>).
+#   2. R environment with Python 3.10 and R 4.5.3 (/tmp/r_env-<user>).
 #      If another user already built their /tmp/r_env-<other> on this node,
 #      it is cloned (fast) instead of solved from scratch. FORCE_R_ENV_SOLVE=1
 #      forces a fresh build.
@@ -35,7 +35,7 @@
 #   - "PySpark + lhn-prod (v0.1.0)" for production Spark work
 #   - "PySpark + lhn-dev (v0.2.0)" for development Spark work
 #   - "Python 3.10 (r_env)" for Python ML work
-#   - "R 4.4.0 (r_env)" for R analysis
+#   - "R 4.5.3 (r_env)" for R analysis
 
 # Note: Not using -u (nounset) because conda activation scripts have unbound variables
 set -eo pipefail
@@ -600,14 +600,23 @@ conda clean --all -y
 echo ""
 echo "========== Part 5: Create R Environment =========="
 
-R_VERSION="4.4.0"
+# R 4.5.3 since 2026-12-24 (Harlan). conda-forge had stopped rebuilding r-sf/r-units
+# for R 4.4, and the 4.4 geospatial solve took 5 h that morning. REVISIT when
+# conda-forge adds R 4.7: 4.5 then becomes the line that stops getting rebuilds.
+# Rollback: set this back to "4.4.0" (the version guards below then force a rebuild).
+R_VERSION="4.5.3"
 PYTHON_VERSION="3.10"
 R_ENV_PATH="/tmp/r_env-$CURRENT_USER"
+
+# True when the env at $1 was built with r-base $R_VERSION. Reads conda's own metadata
+# rather than running another user's bin/R. Guards the reuse and sibling-clone paths:
+# without it, an env left over from the previous R version is kept silently.
+r_env_is_version() { compgen -G "$1/conda-meta/r-base-${R_VERSION}-*.json" >/dev/null; }
 
 SKIP_R_ENV_BUILD=0
 # .build-complete is touched only after every r_env package step below; without it a
 # relaunch after a mid-build death would treat a half-built env as complete (2026-12-15).
-if [ -d "$R_ENV_PATH" ] && [ -x "$R_ENV_PATH/bin/R" ] && [ -d "$R_ENV_PATH/lib/R/library" ] && [ -f "$R_ENV_PATH/.build-complete" ] && [ "${FORCE_R_ENV_SOLVE:-0}" != "1" ]; then
+if [ -d "$R_ENV_PATH" ] && [ -x "$R_ENV_PATH/bin/R" ] && [ -d "$R_ENV_PATH/lib/R/library" ] && [ -f "$R_ENV_PATH/.build-complete" ] && r_env_is_version "$R_ENV_PATH" && [ "${FORCE_R_ENV_SOLVE:-0}" != "1" ]; then
     echo "R environment already complete at $R_ENV_PATH — skipping rebuild."
     echo "(Set FORCE_R_ENV_SOLVE=1 to force a full rebuild.)"
     SKIP_R_ENV_BUILD=1
@@ -653,6 +662,8 @@ if [ -z "${FORCE_R_ENV_SOLVE:-}" ] && [ "$SKIP_R_ENV_BUILD" -eq 0 ]; then
         [ "$candidate" = "$R_ENV_PATH" ] && continue
         [ -x "$candidate/bin/R" ] || continue           # complete env only
         [ -d "$candidate/lib/R/library" ] || continue   # R library populated
+        [ -f "$candidate/.build-complete" ] || continue  # not a sibling still mid-build
+        r_env_is_version "$candidate" || continue        # same R version, or we'd inherit the old one
         echo "Found a sibling R environment at $candidate (built by another user)."
         echo "Cloning it to $R_ENV_PATH — skips the solve + CRAN/GitHub builds..."
         # Use the *shared Miniconda's conda* explicitly for the clone. The sibling
@@ -704,7 +715,7 @@ if [ "$CLONED_R_ENV" -eq 0 ]; then
     # rejects repo.anaconda.com's Let's Encrypt cert as expired
     # ("OpenSSL verify result: certificate has expired (10)"), which failed the
     # whole r_env solve even though conda-forge (conda.anaconda.org) fetched
-    # fine. conda-forge has python 3.10, r-base 4.4.0 and every r-* package we
+    # fine. conda-forge has python 3.10, r-base 4.5.3 and every r-* package we
     # need, so overriding to conda-forge-only sidesteps the broken host entirely
     # (and drops the Anaconda commercial-ToS warning).
     MINICONDA_CONDA="/tmp/miniconda/bin/conda"
@@ -719,6 +730,7 @@ if [ "$CLONED_R_ENV" -eq 0 ]; then
         SOLVE_CMD=(conda create -y --override-channels -p "$R_ENV_PATH" -c conda-forge)
     fi
 
+    GEO_SPECS="r-sf r-units"
     echo "Creating R ${R_VERSION} environment with Python ${PYTHON_VERSION} + R packages (single-shot solve)..."
     echo "Solver: $SOLVER_DESC"
     until [ "$RETRY_COUNT" -ge "$MAX_RETRIES" ]
@@ -726,9 +738,16 @@ if [ "$CLONED_R_ENV" -eq 0 ]; then
         # Note: -c conda-forge applies to ALL specs on this command line, including
         # the R-package set. r-rcpptoml is pinned here because the old code added
         # it in a separate `conda install` step (a second solve) for reticulate.
+        # r-irkernel comes from conda, not a CRAN compile, so a failed source build
+        # cannot kill the script at kernel registration. r-sf/r-units ride along on
+        # the FIRST attempt only (they solved single-shot under R 4.5.3 on 2026-12-24,
+        # dry run with CONDA_OVERRIDE_GLIBC=2.27); if that attempt fails, the retries
+        # drop them so a geospatial conflict cannot cost the whole r_env, and the
+        # separate non-fatal geospatial step below tries them again.
         "${SOLVE_CMD[@]}" \
-            python=${PYTHON_VERSION} r-base=${R_VERSION} cmake r-rcpptoml \
-            $R_CONDA_SPECS && break
+            python=${PYTHON_VERSION} r-base=${R_VERSION} cmake r-rcpptoml r-irkernel \
+            $GEO_SPECS $R_CONDA_SPECS && break
+        GEO_SPECS=""
         RETRY_COUNT=$((RETRY_COUNT+1))
         echo "Environment creation failed. Retrying... (Attempt $RETRY_COUNT of $MAX_RETRIES)"
         sleep 5
@@ -770,14 +789,18 @@ EOF
     # Jupyter kernel registrations further down run either way, since kernels
     # live in $HOME and are not part of the cloned env prefix.
     if [ "$CLONED_R_ENV" -eq 0 ]; then
-        # ─── Geospatial R packages (separate, non-fatal solve) ────────────────
-        # r-sf and r-units pull libgdal-core / libxml2 versions that conflict
-        # with r-base=4.4.0 in the main env-creation solve (commented out in
-        # requirements-R.txt). Try them in a smaller follow-up solve here —
-        # the smaller spec set is much more likely to resolve. If it still
-        # fails, log a warning and continue: usmap/usmapdata GitHub installs
-        # may fail, but everything non-geospatial works.
+        # ─── Geospatial R packages (fallback, non-fatal solve) ────────────────
+        # Under R 4.4.0 r-sf and r-units conflicted with the main solve, so they
+        # were installed here, separately. Under R 4.5.3 they are in the main
+        # solve's first attempt, and this step runs only when they are still
+        # missing (the main solve fell back to its retries without them). This
+        # incremental install is the configuration that took 5 h on 2026-12-24
+        # under R 4.4. If it fails, log a warning and continue: usmap/usmapdata
+        # GitHub installs may fail, but everything non-geospatial works.
         echo ""
+        if "$R_ENV_PATH/bin/Rscript" -e "quit(status = !all(sapply(c('sf', 'units'), requireNamespace, quietly = TRUE)))" >/dev/null 2>&1; then
+            echo "Geospatial R packages (sf, units) already installed by the main solve; skipping the separate solve."
+        else
         echo "Attempting separate geospatial R packages solve (r-sf, r-units)..."
         # --override-channels for the same reason as the main solve: conda-forge
         # only, never touch repo.anaconda.com (expired cert on this container).
@@ -791,10 +814,11 @@ EOF
         else
             echo ""
             echo "  ⚠  WARNING: r-sf / r-units install failed — conda-forge libgdal stack"
-            echo "             may be temporarily incompatible with r-base=4.4.0."
+            echo "             may be temporarily incompatible with r-base=${R_VERSION}."
             echo "             Consequences: GitHub usmap and usmapdata installs may"
             echo "             also fail. Everything else (tidyverse, tidymodels,"
             echo "             targets, survival, etc.) is unaffected."
+        fi
         fi
 
         # Install Python packages for R environment
@@ -838,9 +862,9 @@ EOF
 
         # Install GitHub-only R packages
         echo "Installing R packages from GitHub..."
-        R -e "if (!requireNamespace('treeshap', quietly=TRUE)) remotes::install_github('ModelOriented/treeshap', lib='$R_LIB_PATH')"
-        R -e "if (!requireNamespace('usmapdata', quietly=TRUE)) remotes::install_github('pdil/usmapdata', lib='$R_LIB_PATH', dependencies=TRUE)"
-        R -e "if (!requireNamespace('usmap', quietly=TRUE)) remotes::install_github('pdil/usmap', lib='$R_LIB_PATH', dependencies=TRUE)"
+        R -e "if (!requireNamespace('treeshap', quietly=TRUE)) remotes::install_github('ModelOriented/treeshap', lib='$R_LIB_PATH')" || echo "  WARNING: GitHub install of treeshap failed (non-fatal; set -e would otherwise end setup here)"
+        R -e "if (!requireNamespace('usmapdata', quietly=TRUE)) remotes::install_github('pdil/usmapdata', lib='$R_LIB_PATH', dependencies=TRUE)" || echo "  WARNING: GitHub install of usmapdata failed (non-fatal; set -e would otherwise end setup here)"
+        R -e "if (!requireNamespace('usmap', quietly=TRUE)) remotes::install_github('pdil/usmap', lib='$R_LIB_PATH', dependencies=TRUE)" || echo "  WARNING: GitHub install of usmap failed (non-fatal; set -e would otherwise end setup here)"
     else
         echo "Cloned env already contains geospatial + Python + CRAN + GitHub packages; skipping rebuilds."
     fi
@@ -1572,11 +1596,11 @@ echo "========== R Environment =========="
 echo ""
 echo "  R ENVIRONMENT:"
 echo "    Environment: $R_ENV_PATH"
-echo "    R Version: 4.4.0"
+echo "    R Version: ${R_VERSION} (intended; the kernel name shows the built version)"
 echo "    Python Version: 3.10"
 echo "    Kernels:"
 echo "      - Python 3.10 (r_env)  <- For Python ML work"
-echo "      - R 4.4.0 (r_env)      <- For R analysis"
+echo "      - R ${R_VERSION} (r_env)      <- For R analysis"
 echo ""
 echo "    Activate: conda activate $R_ENV_PATH"
 echo ""
@@ -1645,7 +1669,7 @@ echo "    Spark Upgraded + lhn-dev (Metastore) <- Uses lhn_dev env pyspark + met
 echo ""
 echo "  OTHER KERNELS:"
 echo "    Python 3.10 (r_env)  <- For Python ML work (no Spark)"
-echo "    R 4.4.0 (r_env)      <- For R analysis"
+echo "    R ${R_VERSION} (r_env)      <- For R analysis"
 echo ""
 echo "  PLOTNINE / PLOTS (hybrid PySpark kernels):"
 echo "    setup-user installs plotnine==0.8.0 into lhn_dev + /opt/conda and sets"
@@ -1677,11 +1701,12 @@ SETUP_OK_MARKER="/tmp/hdl-setup-ok-$CURRENT_USER"
 rm -f "$SETUP_OK_MARKER"
 # stderr is left to reach the log, so an UNVERIFIED day says why.
 if "$R_ENV_PATH/bin/Rscript" -e "library(IRkernel)" >/dev/null \
+   && "$R_ENV_PATH/bin/Rscript" -e "stopifnot(getRversion() == '$R_VERSION')" >/dev/null \
    && "$DEV_ENV_PATH/bin/python" -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('lhn') is None)" \
    && [ -x "$R_ENV_PATH/bin/txtarchive" ]; then
     date +%F > "$SETUP_OK_MARKER"
-    echo "SETUP_VERIFIED: r_env loads IRkernel, lhn_dev finds lhn, txtarchive present -> $SETUP_OK_MARKER"
+    echo "SETUP_VERIFIED: r_env is R $R_VERSION and loads IRkernel, lhn_dev finds lhn, txtarchive present -> $SETUP_OK_MARKER"
 else
-    echo "SETUP_UNVERIFIED: r_env IRkernel, lhn_dev lhn or r_env txtarchive missing; no marker written"
+    echo "SETUP_UNVERIFIED: r_env not R $R_VERSION, or r_env IRkernel, lhn_dev lhn or r_env txtarchive missing; no marker written"
 fi
 echo "Setup completed at: $(date)"
